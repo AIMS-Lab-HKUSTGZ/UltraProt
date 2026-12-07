@@ -1,0 +1,4 @@
+wandb_name: 'ultra_prot'
+gpus: 1
+load_weights: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_intensity.pt
+intensity_threshold: 0.01

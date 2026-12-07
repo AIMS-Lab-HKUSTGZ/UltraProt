@@ -1,0 +1,6 @@
+wandb_name: 'ultra_prot'
+gpus: 1
+load_weights: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_pretrain.pt
+result_dir: prediction_results
+mass_infer: true
+num_workers: 0  # Recommended for deterministic IterableDataset iteration on small MGF files

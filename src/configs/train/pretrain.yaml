@@ -1,0 +1,22 @@
+# dataloader
+num_workers: 4
+pin_memory: true
+
+# optimizer
+learning_rate: 3e-4
+weight_decay: 0.01
+warmup_step: 2000
+lr_scale: 10
+
+# contrastive temperature
+temp_init: 0.07
+temp_min: 0.001
+temp_max: 4.6 # ln(100)
+learnable_temp: False
+
+# other
+ema_decay: 0.999
+queue_size: 131072
+gradient_accumulation_steps: 1
+gradient_clip_val: 1.0
+gradient_clip_algorithm: norm

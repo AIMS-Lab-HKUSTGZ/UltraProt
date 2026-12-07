@@ -1,0 +1,10 @@
+name: ultraprot
+test_paths: ['${oc.env:PROJECT_ROOT,.}/examples/demo_igg1_trypsin.mgf']
+n_peaks: 200
+min_mz: 50.0
+max_mz: 2500
+min_intensity: 0.01
+remove_precursor_tol: 2.0
+max_len: 50
+beams: 5
+eval_batch_size: 32

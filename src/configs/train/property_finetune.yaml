@@ -1,0 +1,15 @@
+# dataloader
+num_workers: 16
+pin_memory: true
+
+# optimizer
+learning_rate: 2e-5
+weight_decay: 1e-4
+warmup_step: 2000
+lr_scale: 10  
+
+# gradient
+gradient_accumulation_steps: 1
+gradient_clip_val: 1.0
+gradient_clip_algorithm: norm
+

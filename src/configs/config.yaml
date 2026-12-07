@@ -1,0 +1,12 @@
+defaults:
+    - _self_
+    - general : general_default
+    - model : model_default
+    - train : pretrain
+    - datasets : pretrain
+
+hydra:
+  job:
+    chdir: False
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}-${datasets.name}/demo

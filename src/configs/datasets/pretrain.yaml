@@ -1,0 +1,21 @@
+name: ultraprot
+train_paths:
+  - '${oc.env:PROJECT_ROOT,.}/data/pretrain/MassIVE_KB'
+  - '${oc.env:PROJECT_ROOT,.}/data/pretrain/IPX0000937001'
+  - '${oc.env:PROJECT_ROOT,.}/data/pretrain/PXD010595'
+  - '${oc.env:PROJECT_ROOT,.}/data/pretrain/PXD004732'
+  - '${oc.env:PROJECT_ROOT,.}/data/pretrain/PXD021013'
+val_paths: ['${oc.env:PROJECT_ROOT,.}/data/val/Homo-sapiens.mgf']
+test_paths: ['${oc.env:PROJECT_ROOT,.}/examples/demo_igg1_trypsin.mgf']
+
+n_peaks: 100  # 100 for training, 200 for evaluation
+min_mz: 50.0
+max_mz: 2500
+min_intensity: 0.01
+remove_precursor_tol: 2.0
+max_len: 50
+
+steps: 100000
+train_batch_size: 512
+eval_batch_size: 256
+beams: 5

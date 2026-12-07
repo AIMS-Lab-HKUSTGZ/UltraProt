@@ -1,0 +1,18 @@
+name: rt_ccs_property
+
+task: rt  # 'rt' (use weights/ultraprot_rt.pt) or 'ccs' (use weights/ultraprot_ccs.pt)
+train_path: '${oc.env:PROJECT_ROOT,.}/data/property/train.csv'
+val_path: '${oc.env:PROJECT_ROOT,.}/data/property/val.csv'
+test_path: '${oc.env:PROJECT_ROOT,.}/data/property/test.csv'
+
+max_len: 50
+
+# Standardization parameters for de-normalizing model predictions
+irt_mean: 55.939142
+irt_std: 43.670212
+ccs_mean: 475.545205
+ccs_std: 109.083740
+
+steps: 270000  # 270000 for RT; 140700 for CCS
+train_batch_size: 512
+eval_batch_size: 1024

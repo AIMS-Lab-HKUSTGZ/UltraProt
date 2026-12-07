@@ -1,0 +1,14 @@
+name: ultraprot
+target_database: ['${oc.env:PROJECT_ROOT,.}/examples/demo_database.fasta']
+database_dir: '${oc.env:PROJECT_ROOT,.}/outputs/database'
+batch_size: 2048
+n_workers: 4
+max_len: 50
+use_faiss: True
+use_fp16: False
+
+ptm:
+  enabled: true
+  acetyl: true
+  oxidation: true
+  max_per_peptide: 1

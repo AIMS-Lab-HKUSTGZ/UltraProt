@@ -1,0 +1,17 @@
+name: ultraprot
+data_dir: ['${oc.env:PROJECT_ROOT,.}/examples/demo_igg1_trypsin.mgf']
+database_dir: '${oc.env:PROJECT_ROOT,.}/outputs/database'
+
+mass_filter: False
+top_k: 10
+ppm: 10.0
+FDR: 0.05
+n_peaks: 200
+min_mz: 50.0
+max_mz: 2500
+min_intensity: 0.01
+remove_precursor_tol: 2.0
+max_len: 50
+batch_size: 512
+use_fp16: False
+# Static modifications (including N-terminal offset) are handled during database building.

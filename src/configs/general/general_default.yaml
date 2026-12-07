@@ -1,0 +1,16 @@
+wandb: 'disabled'             # online | offline | disabled
+wandb_name: 'ultra_prot'
+gpus: 1
+
+load_weights: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_pretrain.pt
+resume: null
+
+val_check_interval: 10000
+check_val_every_n_epoch: 1
+early_stop_patience: 5
+mass_infer: true
+
+log_every_steps: 50
+
+evaluate_all_checkpoints: False
+checkpoint_strategy: 'last'

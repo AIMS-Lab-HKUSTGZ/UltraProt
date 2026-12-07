@@ -1,0 +1,86 @@
+{
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA A800-SXM4-80GB",
+  "n_spectra": 45,
+  "n_library_peptides": 160,
+  "active_unique_parameters": {
+    "config_i_pretrain_core": 265049120,
+    "config_ii_intensity": 86842867,
+    "config_iii_rt": 86352386,
+    "config_iv_ccs": 86352386
+  },
+  "task1_database_search": {
+    "mass_window_ppm": 20.0,
+    "mass_window_top1_hits": 44,
+    "mass_window_top1_recall": 0.9778,
+    "full_library_top1_hits": 44,
+    "full_library_top1_recall": 0.9778
+  },
+  "task2_denovo_sequencing": {
+    "beams": 5,
+    "mass_tolerance_da": 0.5,
+    "exact_il_hits": 42,
+    "exact_il_recall": 0.9333
+  },
+  "task3_spectral_clustering": {
+    "n_clusters": 20,
+    "purity": 0.9333,
+    "adjusted_rand_index": 0.8708,
+    "mean_intra_peptide_cosine": 0.9417,
+    "mean_inter_peptide_cosine": 0.0363
+  },
+  "task4_fragment_intensity": {
+    "output_dim": 882,
+    "median_cosine": 0.8971,
+    "mean_cosine": 0.8507,
+    "median_spectral_angle": 0.7088,
+    "n_evaluated": 44
+  },
+  "task5_rt_prediction": {
+    "pearson_r": 0.9534,
+    "spearman_rho": 0.9512,
+    "huber_calibrated_median_abs_err_sec": 73.8
+  },
+  "task6_ccs_prediction": {
+    "min_angstrom2": 321.98,
+    "max_angstrom2": 731.16,
+    "mean_by_charge_angstrom2": {
+      "2+": 372.4,
+      "3+": 514.0,
+      "4+": 658.5
+    }
+  },
+  "task7_ultraprot_plus": {
+    "n_candidates": 276,
+    "n_rt_consensus_anchors": 43,
+    "rt_huber_median_abs_err_sec": 73.8,
+    "catboost_executed": true,
+    "catboost_version_verified": "1.2.8",
+    "run_summary": {
+      "source_run": "IgG1_Heavy_Chain_Trypsin_1",
+      "n_candidates": 276,
+      "n_spectra": 45,
+      "n_consensus_spectra": 43,
+      "n_positive_labels": 43,
+      "n_negative_labels": 221,
+      "status": "rescored"
+    },
+    "native_top1_target_psms": 45,
+    "native_top1_exact_il_hits": 44,
+    "ultraprot_plus_top1_target_psms": 45,
+    "ultraprot_plus_top1_exact_il_hits": 45,
+    "in_memory_determinism_max_diff": 0.0
+  },
+  "timings_sec": {
+    "load_config_i_sec": 6.912,
+    "task1_database_search_sec": 0.297,
+    "task2_denovo_sec": 2.916,
+    "task3_clustering_sec": 0.01,
+    "ultraprot_plus_teacher_forcing_sec": 0.301,
+    "task4_intensity_sec": 1.438,
+    "task5_rt_sec": 1.313,
+    "task6_ccs_sec": 2.652,
+    "task7_ultraprot_plus_sec": 0.091,
+    "total_wall_sec": 16.21
+  }
+}

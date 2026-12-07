@@ -1,0 +1,26 @@
+embed_dim: 512
+max_charge: 10
+
+# Fragment-intensity simulation
+intensity_bins: 20
+max_by_charge: 3
+dropout: 0.1
+
+# Bidirectional peptide encoder / causal decoder base config
+med_config:
+  attention_probs_dropout_prob: 0.1
+  hidden_act: "gelu"
+  hidden_dropout_prob: 0.1
+  hidden_size: 768
+  initializer_range: 0.02
+  intermediate_size: 3072
+  layer_norm_eps: 1.0e-12
+  max_position_embeddings: 100
+  model_type: "bert"
+  num_attention_heads: 12
+  num_hidden_layers: 12
+  pad_token_id: 0
+  type_vocab_size: 2
+  vocab_size: 32
+  encoder_width: 768
+  add_cross_attention: false

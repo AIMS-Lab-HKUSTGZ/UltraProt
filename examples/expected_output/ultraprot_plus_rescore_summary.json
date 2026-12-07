@@ -1,0 +1,15 @@
+{
+  "status": "RESCORING_COMPLETE",
+  "rows": 276,
+  "runs": [
+    {
+      "source_run": "IgG1_Heavy_Chain_Trypsin_1",
+      "n_candidates": 276,
+      "n_spectra": 45,
+      "n_consensus_spectra": 43,
+      "n_positive_labels": 43,
+      "n_negative_labels": 221,
+      "status": "rescored"
+    }
+  ]
+}

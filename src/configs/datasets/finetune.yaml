@@ -1,0 +1,15 @@
+name: ultraprot
+train_paths: ['${oc.env:PROJECT_ROOT,.}/data/finetune/train']
+val_paths: ['${oc.env:PROJECT_ROOT,.}/data/finetune/val']
+test_paths: ['${oc.env:PROJECT_ROOT,.}/data/finetune/test']
+n_peaks: 100  # 100 for training, 200 for evaluation
+min_mz: 50.0
+max_mz: 2500
+min_intensity: 0.01
+remove_precursor_tol: 2.0
+max_len: 50
+
+steps: 200000
+train_batch_size: 512
+eval_batch_size: 128
+beams: 40

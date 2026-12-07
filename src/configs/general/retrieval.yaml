@@ -1,0 +1,4 @@
+wandb_name: 'ultra_prot'
+gpus: 1
+load_weights: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_pretrain.pt
+num_workers: 0

@@ -1,0 +1,23 @@
+name: ultraprot
+train_paths:
+  - '${oc.env:PROJECT_ROOT,.}/data/simulation/MassIVE_KB'
+  - '${oc.env:PROJECT_ROOT,.}/data/simulation/IPX0000937001'
+  - '${oc.env:PROJECT_ROOT,.}/data/simulation/PXD004732'
+  - '${oc.env:PROJECT_ROOT,.}/data/simulation/PXD010595'
+  - '${oc.env:PROJECT_ROOT,.}/data/simulation/PXD021013'
+val_paths: ['${oc.env:PROJECT_ROOT,.}/data/simulation/val']
+test_paths: ['${oc.env:PROJECT_ROOT,.}/examples/demo_peptides.tsv']
+
+n_peaks: 100
+min_mz: 50.0
+max_mz: 2500
+bin_size: 0.1
+min_intensity: 0.01
+remove_precursor_tol: 2.0
+max_len: 50
+max_by_charge: 3
+
+steps: 145000
+train_batch_size: 2048
+eval_batch_size: 4096
+beams: 5

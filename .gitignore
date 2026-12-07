@@ -1,0 +1,46 @@
+# Model checkpoints & large weights (hosted on Hugging Face / Zenodo)
+weights/*.pt
+weights/*.pth
+weights/*.ckpt
+weights/*.safetensors
+*.ckpt
+*.pth
+
+# Local data and run outputs
+data/
+outputs/
+wandb/
+lightning_logs/
+prediction_results/
+simu_parquet/
+*.mgf.index
+
+# Keep lightweight example demo inputs and reference outputs
+!examples/
+!examples/**
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor artifacts
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.*
+
+# CatBoost training metadata
+catboost_info/

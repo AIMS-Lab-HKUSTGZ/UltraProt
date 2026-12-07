@@ -1,0 +1,6 @@
+wandb_name: 'ultraprot_property'
+gpus: 1
+load_weights: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_rt.pt
+resume: ${oc.env:PROJECT_ROOT,.}/weights/ultraprot_pretrain.pt
+val_check_interval: null
+check_val_every_n_epoch: 1
