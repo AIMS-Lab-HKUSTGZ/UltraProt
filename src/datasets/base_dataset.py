@@ -80,10 +80,11 @@ class BaseMassSpecDataset:
         mz_np = np.array(mz_array)
         int_np = np.array(int_array)
         
+        initial_sort = None
         if len(mz_np) > 0:
-            sort_indices = np.argsort(mz_np)
-            mz_np = mz_np[sort_indices]
-            int_np = int_np[sort_indices]
+            initial_sort = np.argsort(mz_np, kind="mergesort")
+            mz_np = mz_np[initial_sort]
+            int_np = int_np[initial_sort]
         
         spectrum = sus.MsmsSpectrum(
             "",
@@ -118,4 +119,7 @@ class BaseMassSpecDataset:
             # Replace invalid spectra by a dummy spectrum.
             result = torch.zeros(self.n_peaks, 2).float()
 
-        return result, spectrum.get_filtered_original_indices()
+        filtered_orig = spectrum.get_filtered_original_indices()
+        if initial_sort is not None and len(filtered_orig) > 0:
+            filtered_orig = initial_sort[filtered_orig]
+        return result, filtered_orig

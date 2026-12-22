@@ -397,120 +397,79 @@ def intensity_predictions_to_theoretical_peaks(
     num_workers: Optional[int] = None,
     batch_size_precompute: int = 1000,
     batch_size_process: int = 10000,
+    min_mz: float = 50.0,
+    max_mz: float = 2500.0,
+    cysteine_mode: str = "carbamidomethyl",
 ) -> List[Tuple[np.ndarray, np.ndarray]]:
     """
     Convert predicted fragment-ion intensities into (m/z, intensity) peak pairs
-    using a precomputed lookup table.
-
-    Optimization strategy:
-    1. Deduplicate peptides to collect unique sequences.
-    2. Precompute theoretical ion m/z arrays in parallel batches across processes
-       to minimize IPC overhead.
-    3. Match and filter peaks across all samples in parallel using the lookup table.
-
-    Args:
-        intensity_predictions: Predicted intensity tensor of shape [batch_size, by_vector_dim].
-        peptides: List of peptide sequences.
-        charges: List of precursor charge states (unused; kept for API compatibility).
-        max_len: Maximum peptide length.
-        max_by_charge: Maximum fragment ion charge state.
-        neutral_loss_types: List of neutral loss types.
-        threshold: Minimum predicted intensity threshold to retain a peak.
-        num_workers: Number of worker processes (defaults to CPU core count if None).
-        batch_size_precompute: Number of unique peptides per precomputation batch.
-        batch_size_process: Number of samples per processing batch.
-
-    Returns:
-        List of (mz_array, intensity_array) tuples for each sample.
+    using the canonical training/demo backbone b/y coordinate layout
+    (``compute_backbone_by_coordinates``), respecting precursor charge and m/z bounds.
     """
     total_size = intensity_predictions.shape[0]
-    intensities_np = intensity_predictions.cpu().numpy()
-    
-    # Step 1: Collect unique peptide sequences
-    print("Step 1: Collecting unique peptides...")
-    unique_peptides = list(set(peptides))
-    print(f"  Unique peptides: {len(unique_peptides)} (total samples: {total_size})")
-    
-    # Step 2: Precompute theoretical ions in parallel (CPU-bound)
-    if num_workers is None:
-        num_workers = mp.cpu_count()
-    print(f"Step 2: Precomputing theoretical ions in parallel ({num_workers} processes, batch size: {batch_size_precompute})...")
-    
-    # Split unique peptides into batches
-    num_batches_precompute = (len(unique_peptides) + batch_size_precompute - 1) // batch_size_precompute
-    peptide_batches = [
-        unique_peptides[i * batch_size_precompute:(i + 1) * batch_size_precompute]
-        for i in range(num_batches_precompute)
-    ]
-    
-    theo_mz_cache = {}
-    with ProcessPoolExecutor(max_workers=num_workers) as executor:
-        # Submit batched precomputation tasks
-        future_to_batch = {
-            executor.submit(_precompute_batch_theoretical_ions, (batch, max_len, max_by_charge, neutral_loss_types)): i
-            for i, batch in enumerate(peptide_batches)
-        }
-        
-        # Collect results and populate the lookup table
-        for future in tqdm(as_completed(future_to_batch), total=len(peptide_batches), desc="Precomputing theoretical ions"):
+    intensities_np = intensity_predictions.detach().cpu().numpy()
+
+    coord_cache: Dict[Tuple[str, int], Optional[np.ndarray]] = {}
+    peaks_list: List[Tuple[np.ndarray, np.ndarray]] = []
+    empty_count = 0
+
+    for idx in range(total_size):
+        peptide = peptides[idx]
+        charge = int(charges[idx])
+        cache_key = (peptide, charge)
+        if cache_key not in coord_cache:
             try:
-                batch_result = future.result()
-                theo_mz_cache.update(batch_result)
-            except Exception as e:
-                batch_idx = future_to_batch[future]
-                print(f"Warning: Failed to compute theoretical ions for batch {batch_idx}: {e}")
-                continue
-    
-    print(f"  Precomputation complete: computed theoretical ions for {len(theo_mz_cache)} peptides")
-    
-    # Step 3: Process all samples in parallel using the lookup table (CPU-bound)
-    print(f"Step 3: Processing samples with lookup table ({num_workers} processes, batch size: {batch_size_process})...")
-    
-    # Partition samples into batches and pass theo_mz_cache to each worker
-    num_batches_process = (total_size + batch_size_process - 1) // batch_size_process
-    sample_batches = [
-        (
-            list(range(i * batch_size_process, min((i + 1) * batch_size_process, total_size))),
-            [peptides[j] for j in range(i * batch_size_process, min((i + 1) * batch_size_process, total_size))],
-            [intensities_np[j] for j in range(i * batch_size_process, min((i + 1) * batch_size_process, total_size))],
-            theo_mz_cache,  # Shared theoretical m/z lookup table
-            max_len,
-            max_by_charge,
-            neutral_loss_types,
-            threshold,
+                coord_cache[cache_key] = compute_backbone_by_coordinates(
+                    peptide=peptide,
+                    max_len=max_len,
+                    max_by_charge=max_by_charge,
+                    precursor_charge=charge,
+                    cysteine_mode=cysteine_mode,
+                )
+            except Exception as exc:
+                print(f"Warning: failed to compute theoretical b/y coordinates for '{peptide}' (z={charge}): {exc}")
+                coord_cache[cache_key] = None
+
+        theo_mz = coord_cache[cache_key]
+        if theo_mz is None or len(theo_mz) == 0:
+            empty_count += 1
+            peaks_list.append((np.array([], dtype=np.float32), np.array([], dtype=np.float32)))
+            continue
+
+        pred_vec = np.asarray(intensities_np[idx], dtype=np.float32)
+        n = min(len(theo_mz), len(pred_vec))
+        mz_arr = theo_mz[:n]
+        int_arr = pred_vec[:n]
+
+        valid_mask = (
+            np.isfinite(mz_arr)
+            & np.isfinite(int_arr)
+            & (mz_arr >= min_mz)
+            & (mz_arr <= max_mz)
+            & (int_arr > threshold)
         )
-        for i in range(num_batches_process)
-    ]
-    
-    peaks_list = [None] * total_size
-    with ProcessPoolExecutor(max_workers=num_workers) as executor:
-        # Submit all batch jobs using the module-level worker function
-        futures = {
-            executor.submit(_process_batch_samples, batch): i
-            for i, batch in enumerate(sample_batches)
-        }
-        
-        # Collect results as batches finish
-        for future in tqdm(as_completed(futures), total=len(sample_batches), desc="Processing theoretical ions"):
-            try:
-                batch_results = future.result()
-                for idx, peaks in batch_results:
-                    peaks_list[idx] = peaks
-            except Exception as e:
-                batch_idx = futures[future]
-                print(f"Warning: Failed to process samples for batch {batch_idx}: {e}")
-                # Populate failed batch entries with empty arrays
-                batch = sample_batches[batch_idx]
-                for idx in batch[0]:
-                    if peaks_list[idx] is None:
-                        peaks_list[idx] = (np.array([], dtype=np.float32), np.array([], dtype=np.float32))
-                continue
-    
-    # Ensure every entry is populated (handle any remaining None values)
-    for i in range(total_size):
-        if peaks_list[i] is None:
-            peaks_list[i] = (np.array([], dtype=np.float32), np.array([], dtype=np.float32))
-    
+        if not np.any(valid_mask):
+            empty_count += 1
+            peaks_list.append((np.array([], dtype=np.float32), np.array([], dtype=np.float32)))
+            continue
+
+        sel_mz = mz_arr[valid_mask]
+        sel_int = int_arr[valid_mask]
+        mz_intensity_dict: Dict[float, float] = {}
+        for mz, inten in zip(sel_mz, sel_int):
+            mz_key = round(float(mz), 6)
+            prev = mz_intensity_dict.get(mz_key)
+            val = float(inten)
+            if prev is None or val > prev:
+                mz_intensity_dict[mz_key] = val
+
+        sorted_mz = sorted(mz_intensity_dict.keys())
+        sorted_int = [mz_intensity_dict[m] for m in sorted_mz]
+        peaks_list.append((np.array(sorted_mz, dtype=np.float32), np.array(sorted_int, dtype=np.float32)))
+
+    if empty_count > 0:
+        print(f"Warning: {empty_count} of {total_size} simulated spectra produced zero peaks above threshold={threshold}.")
+
     return peaks_list
 
 
@@ -719,7 +678,7 @@ def write_mgf_spectrum(
     
     f.write("BEGIN IONS\n")
     f.write(f"PEPMASS={precursor_mz:.6f}\n")
-    f.write(f"CHARGE={charge:+.0f}\n")
+    f.write(f"CHARGE={int(round(charge))}+\n")
     if peptide:
         f.write(f"SEQ={peptide}\n")
     if act_type and act_type != "UNK":
@@ -786,8 +745,11 @@ def compute_backbone_by_coordinates(
     nterm_mods = {"(acetyl)": 42.010565, "(carbamyl)": 43.005814, "(-nh3)": -17.026549}
     res_mods = {"carbamidomethyl": 57.021464, "ox": 15.994915, "deamide": 0.984016, "phos": 79.966331}
 
-    seq = re.sub(r"C\[\+57\.02146\d*\]", "C(carbamidomethyl)", peptide)
-    seq = re.sub(r"M\[\+15\.99491\d*\]", "M(ox)", seq)
+    from src.utils.peptide_utils import normalize_modification
+    raw_seq = peptide.strip()
+    raw_seq = re.sub(r"C\[\+57\.02146\d*\]", "C(carbamidomethyl)", raw_seq)
+    raw_seq = re.sub(r"M\[\+15\.99491\d*\]", "M(ox)", raw_seq)
+    seq = normalize_modification(raw_seq)
     shift = 0.0
     while seq.startswith("("):
         tok = next((m for m in nterm_mods if seq.startswith(m)), None)
@@ -803,9 +765,12 @@ def compute_backbone_by_coordinates(
             raise ValueError(f"Unsupported residue in peptide: {peptide}")
         val = aa_masses[m.group(1)]
         if m.group(2):
-            if m.group(2) not in res_mods:
+            if m.group(2) in res_mods:
+                val += res_mods[m.group(2)]
+            elif re.fullmatch(r"[+-]?\d+(?:\.\d+)?", m.group(2)):
+                val += float(m.group(2))
+            else:
                 raise ValueError(f"Unsupported modification '{m.group(2)}' in peptide: {peptide}")
-            val += res_mods[m.group(2)]
         elif m.group(3):
             val += float(m.group(3))
         elif m.group(1) == "C" and cysteine_mode == "carbamidomethyl":

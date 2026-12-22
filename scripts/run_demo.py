@@ -275,6 +275,23 @@ def encode_token_batch(peptides: list[str], device: torch.device) -> tuple[torch
     return ids, ids != pad
 
 
+def default_device() -> str:
+    """Prefer CUDA, then the Apple Metal backend, then CPU."""
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def device_label(device: torch.device) -> str:
+    if device.type == "cuda":
+        return torch.cuda.get_device_name(device)
+    if device.type == "mps":
+        return "Apple GPU (MPS)"
+    return device.type.upper()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights-dir", type=Path, default=REPO_ROOT / "weights")
@@ -282,13 +299,16 @@ def main() -> None:
     parser.add_argument("--fasta", type=Path, default=REPO_ROOT / "examples/demo_database.fasta")
     parser.add_argument("--model-config", type=Path, default=REPO_ROOT / "src/configs/model/model_default.yaml")
     parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "outputs/demo_run")
-    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--device", default=None,
+        help="PyTorch device override. By default, use CUDA, then Apple MPS, then CPU.",
+    )
     parser.add_argument("--beams", type=int, default=5)
     parser.add_argument("--mass-tol-ppm", type=float, default=20.0)
     args = parser.parse_args()
 
     t_total = time.perf_counter()
-    device = torch.device(args.device)
+    device = torch.device(args.device if args.device is not None else default_device())
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     for fn in ("ultraprot_pretrain.pt", "ultraprot_intensity.pt", "ultraprot_rt.pt", "ultraprot_ccs.pt"):
@@ -331,6 +351,10 @@ def main() -> None:
     model_pre = UltraProt(med_config=med_cfg, embed_dim=cfg["embed_dim"], max_charge=cfg["max_charge"])
     CheckpointLoader.load_model_only(str(args.weights_dir / "ultraprot_pretrain.pt"), model_pre, strict=True)
     model_pre = model_pre.to(device).eval().requires_grad_(False)
+    if device.type == "mps":
+        # PyTorch 2.8 lacks the nested-tensor mask check on Metal.
+        # Keep the standard padded encoder and its original padding mask.
+        model_pre.spectrum_encoder.transformer_encoder.use_nested_tensor = False
     pre_params = sum(p.numel() for p in set(model_pre.parameters()))
     timings["load_config_i_sec"] = round(time.perf_counter() - t0, 3)
 
@@ -703,7 +727,7 @@ def main() -> None:
 
     summary = {
         "device": str(device),
-        "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
+        "gpu_name": device_label(device),
         "n_spectra": len(spectra),
         "n_library_peptides": len(db_entries),
         "active_unique_parameters": {

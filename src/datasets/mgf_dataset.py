@@ -88,6 +88,8 @@ class MGFDataset(BaseMassSpecDataset, Dataset):
                     self._load_mzml(file_path)
                 elif file_ext == '.mgf':
                     self._load_mgf(file_path)
+            except ImportError:
+                raise
             except Exception as e:
                 print(f"Warning: failed to load file {file_path}: {e}")
                 continue
@@ -214,6 +216,12 @@ class MGFDataset(BaseMassSpecDataset, Dataset):
             self.spectra_data.extend(processed_spectra)
             
         except Exception as e:
+            if isinstance(e, ImportError) or "psims" in str(e).lower():
+                raise ImportError(
+                    f"Reading mzML file '{file_path}' requires the optional 'psims' package "
+                    "(`pip install psims`). Verified input format is .mgf; convert .mzML to .mgf "
+                    "or install psims."
+                ) from e
             print(f"Error reading mzML file {file_path}: {e}")
     
     def _process_mgf_spectrum(self, spectrum: Dict, file_name: str, spectrum_counter: int) -> Dict:
@@ -260,16 +268,10 @@ class MGFDataset(BaseMassSpecDataset, Dataset):
         scans_str = _param_str('scans', 'SCANS')
         spectrum_label = raw_title or scans_str or f"index_{spectrum_counter}"
 
-        # Extract peptide sequence
-        peptide = params.get('seq', '')
-        if not peptide and raw_title:
-            if '/' in raw_title:
-                peptide = raw_title.split('/')[0]
-            elif ' ' in raw_title:
-                peptide = raw_title.split()[0]
-            else:
-                peptide = raw_title
-        
+        # TITLE is a spectrum identifier, not a reference sequence.
+        # Unannotated spectra must retain an empty ground-truth field.
+        peptide = _param_str('seq', 'SEQ')
+
         # Extract metadata
         activation_type = params.get('activation', 'UNK')
         scan_id = scans_str

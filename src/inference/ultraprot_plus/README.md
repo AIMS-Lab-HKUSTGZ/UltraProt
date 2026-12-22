@@ -29,9 +29,23 @@ python -m src.inference.ultraprot_plus teacher-forcing \
   --model-config src/configs/model/model_default.yaml \
   --device cuda:0
 
-# 3. Within-RAW CatBoost consensus rescoring (Algorithm S1)
+# 3. Complete all 9 frozen evidence features (physical, fragment cosine, per-run RT calibration, preserving source_run)
+python -m src.inference.ultraprot_plus complete-evidence \
+  --input data/bundle/input_manifest.json \
+  --source-map data/bundle/source_map.parquet \
+  --tf-dir outputs/ultraprot_plus_tf \
+  --output outputs/ultraprot_plus_evidence \
+  --checkpoint weights/ultraprot_pretrain.pt \
+  --rt-checkpoint weights/ultraprot_rt.pt \
+  --simulation-checkpoint weights/ultraprot_intensity.pt \
+  --model-config src/configs/model/model_default.yaml \
+  --device cuda:0
+
+# 4. Within-RAW CatBoost consensus rescoring (Algorithm S1; requires all 9 features and source_run)
 python -m src.inference.ultraprot_plus rescore \
   --evidence outputs/ultraprot_plus_evidence/candidate_evidence.parquet \
   --output outputs/ultraprot_plus_rescored.parquet \
   --summary-json outputs/ultraprot_plus_summary.json
 ```
+
+> **Post-hoc TDC evaluation note:** Because `rescore` outputs are strictly identity-blind (no `is_decoy` column), merge your target/decoy sidecar table before calling `select_top_psm_per_spectrum()` and `compute_tdc_qvalues()`, or pass `decoy_col=None` to `select_top_psm_per_spectrum()` for identity-blind top-1 selection.

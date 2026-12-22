@@ -57,12 +57,18 @@ class PropertyTrainModule(pl.LightningModule):
         outputs = self(batch)
         property_pred = outputs['property_pred']
 
-        # Use normalized target values
+        # Use normalized target values (must be finite; raw RT/CCS columns are not copied here)
         if self.task == 'rt':
             target = batch['irt_normalized']
         else:  # ccs
-            target = batch['ccs_normalized'] 
-        
+            target = batch['ccs_normalized']
+        if not torch.isfinite(target).all():
+            col = 'irt_scaled' if self.task == 'rt' else 'ccs_scaled'
+            raise ValueError(
+                f"Non-finite training target encountered for task='{self.task}'. "
+                f"Ensure the training CSV contains finite standardized '{col}' values."
+            )
+
         loss = F.mse_loss(property_pred, target)
         
         self.lr_recorder(self._get_current_lr())
@@ -79,38 +85,42 @@ class PropertyTrainModule(pl.LightningModule):
     
     def validation_step(self, batch, batch_idx):
         outputs = self(batch)
-        property_pred = outputs['property_pred']
+        property_pred = outputs['property_pred'].detach().float().view(-1)
         
-        # Use normalized target values
-        target = batch['irt_normalized'] if self.task == 'rt' else batch['ccs_normalized']
+        # Use normalized target values (must be finite)
+        target = (batch['irt_normalized'] if self.task == 'rt' else batch['ccs_normalized']).detach().float().view(-1)
+        if not torch.isfinite(target).all():
+            col = 'irt_scaled' if self.task == 'rt' else 'ccs_scaled'
+            raise ValueError(
+                f"Non-finite validation target encountered for task='{self.task}'. "
+                f"Ensure the validation CSV contains finite standardized '{col}' values."
+            )
 
-        # Compute MSE loss and R^2
-        loss = F.mse_loss(property_pred, target)
-        ss_res = ((target - property_pred) ** 2).sum()
-        ss_tot = ((target - target.mean()) ** 2).sum()
-        r2 = 1 - (ss_res / (ss_tot + 1e-8))
-        
+        # Accumulate exact global sufficient statistics across batches
+        diff = target - property_pred
         self.validation_step_outputs.append({
-            'loss': loss,
-            'r2': r2,
+            'n': torch.tensor(float(target.numel()), device=target.device, dtype=torch.float64),
+            'sum_y': target.double().sum(),
+            'sum_y2': (target.double() ** 2).sum(),
+            'sum_sq_err': (diff.double() ** 2).sum(),
         })
     
     def on_validation_epoch_end(self):
         if not self.validation_step_outputs:
             return
         
-        metric_names = self.validation_step_outputs[0].keys()
-        local_avg = {}
-        for metric_name in metric_names:
-            local_avg[metric_name] = torch.stack(
-                [step_output[metric_name] for step_output in self.validation_step_outputs]
-            ).mean()
-        
+        total_n = torch.stack([o['n'] for o in self.validation_step_outputs]).sum()
+        total_y = torch.stack([o['sum_y'] for o in self.validation_step_outputs]).sum()
+        total_y2 = torch.stack([o['sum_y2'] for o in self.validation_step_outputs]).sum()
+        total_sq_err = torch.stack([o['sum_sq_err'] for o in self.validation_step_outputs]).sum()
         self.validation_step_outputs.clear()
 
-        for metric_name in metric_names:
-            prog_bar = (metric_name in ["loss", "r2"])
-            self.log(f"val/{metric_name}", local_avg[metric_name], sync_dist=True, prog_bar=prog_bar)
+        global_mse = (total_sq_err / total_n.clamp(min=1.0)).float()
+        ss_tot = (total_y2 - (total_y ** 2) / total_n.clamp(min=1.0)).clamp(min=0.0)
+        global_r2 = (1.0 - total_sq_err / (ss_tot + 1e-8)).float()
+
+        self.log("val/loss", global_mse, sync_dist=True, prog_bar=True)
+        self.log("val/r2", global_r2, sync_dist=True, prog_bar=True)
     
     def configure_optimizers(self):
         # Separate base_encoder and task-head parameters by weight-decay eligibility

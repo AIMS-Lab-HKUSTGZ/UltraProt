@@ -6,8 +6,8 @@ weights/*.safetensors
 *.ckpt
 *.pth
 
-# Local data and run outputs
-data/
+# Local data and run outputs (keep benchmarks/data/ tracked)
+/data/
 outputs/
 wandb/
 lightning_logs/
@@ -44,3 +44,7 @@ Thumbs.db
 
 # CatBoost training metadata
 catboost_info/
+
+# Isolated one-command demo
+.ultraprot/
+weights/.ultraprot_*/

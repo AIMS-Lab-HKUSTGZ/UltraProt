@@ -57,12 +57,16 @@ def main(cfg: DictConfig):
         max_len=cfg.datasets.get("max_len", 50),
     )
     
+    if dataset.total_samples == 0:
+        raise ValueError(f"Simulation input contains zero peptide rows: {data_paths}")
+
+    # Keep num_workers=0 so IterableDataset output order matches input row order deterministically
     dataloader = DataLoader(
         dataset,
         batch_size=cfg.datasets.get("eval_batch_size", 32),
-        num_workers=cfg.train.get("num_workers", 0),
+        num_workers=0,
         shuffle=False,
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
     )
     
     # Run spectrum simulation

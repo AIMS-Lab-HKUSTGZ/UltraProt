@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from pathlib import Path
 from typing import Iterator, List, Tuple
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ import torch
 from torch.utils.data import IterableDataset, get_worker_info
 from tqdm import tqdm
 
-from src.utils.constants import RESIDUE_MASSES
+from src.utils.constants import AA_TO_IDX, RESIDUE_MASSES
+from src.utils.peptide_utils import normalize_modification
 from .base_dataset import BaseMassSpecDataset
 
 
@@ -83,10 +85,11 @@ class PeptideDataset(BaseMassSpecDataset, IterableDataset):
             raise ValueError("No valid FASTA files were found.")
         return expanded
 
-    def _parse_fasta(self, path: Path) -> List[str]:
-        """Parse a FASTA file and return the list of sequences."""
-        sequences: List[str] = []
-        current_seq = []
+    def _parse_fasta(self, path: Path) -> List[Tuple[str, bool]]:
+        """Parse a FASTA file and return ``(sequence, is_decoy_header)`` tuples."""
+        entries: List[Tuple[str, bool]] = []
+        current_seq: List[str] = []
+        current_decoy = False
         with path.open("r", encoding="utf-8") as fin:
             for line in fin:
                 line = line.strip()
@@ -96,16 +99,48 @@ class PeptideDataset(BaseMassSpecDataset, IterableDataset):
                     if current_seq:
                         seq = "".join(current_seq)
                         if seq:
-                            sequences.append(seq)
+                            entries.append((seq, current_decoy))
                         current_seq = []
+                    header = line[1:].strip().lower()
+                    current_decoy = header.startswith(("decoy_", "decoy|", "rev_", "rev|"))
                 else:
                     current_seq.append(line)
 
         if current_seq:
             seq = "".join(current_seq)
             if seq:
-                sequences.append(seq)
-        return sequences
+                entries.append((seq, current_decoy))
+        return entries
+
+    def _split_display_tokens(self, peptide: str) -> List[str]:
+        """Split a peptide string into validated N-term/residue tokens without losing existing mods."""
+        seq = normalize_modification(peptide.strip())
+        tokens: List[str] = []
+        pos = 0
+        pattern = re.compile(r"\([^)]+\)|[A-Z](?:\([^)]+\))?")
+        for m in pattern.finditer(seq):
+            if m.start() != pos:
+                raise ValueError(f"Unsupported residue or modification token in peptide: {peptide}")
+            tokens.append(m.group(0))
+            pos = m.end()
+        if pos != len(seq) or not tokens:
+            raise ValueError(f"Unsupported residue or modification token in peptide: {peptide}")
+        # Validate every token against model vocabulary (after I->L and bare C->CAM)
+        for tok in tokens:
+            mapped = tok.replace("I", "L")
+            if mapped == "C":
+                mapped = "C(carbamidomethyl)"
+            if mapped not in AA_TO_IDX or mapped in ("[PAD]", "[EOS]", "[CLS]", "[DEC]"):
+                raise ValueError(f"Unsupported token '{tok}' in peptide: {peptide}")
+        if len(tokens) + 1 > self.max_len:
+            raise ValueError(
+                f"Peptide length {len(tokens)} exceeds max_len-1 ({self.max_len - 1}): {peptide}"
+            )
+        return tokens
+
+    def _canonical_key(self, peptide: str) -> str:
+        """Model-equivalent canonical key (I/L-merged, bare C->CAM) for collision checks."""
+        return "".join(self._parse_peptide_tokens(peptide))
 
     def _reverse_peptide(self, peptide: str) -> str:
         """
@@ -114,12 +149,12 @@ class PeptideDataset(BaseMassSpecDataset, IterableDataset):
         Example: (acetyl)PEPM(ox)TIDER -> (acetyl)REDITM(ox)PEP
         (unlike naive string reversal, which would move N-terminal acetyl to the C-terminus).
         """
-        tokens = self._parse_peptide_tokens(peptide)
+        tokens = self._split_display_tokens(peptide)
         # Separate N-terminal modifications from residue tokens
         n_term = []
         body = []
         for t in tokens:
-            if t.startswith("(") and t.endswith(")") and t not in ("[EOS]", "[PAD]", "[CLS]"):
+            if t.startswith("(") and t.endswith(")"):
                 n_term.append(t)
             else:
                 body.append(t)
@@ -130,27 +165,29 @@ class PeptideDataset(BaseMassSpecDataset, IterableDataset):
         """
         Generate post-translational modification variants controlled by self.ptm_*.
 
-        - ptm_enabled=False: return only the unmodified peptide.
-        - ptm_acetyl=True: add N-terminal acetylation.
-        - ptm_oxidation=True: add M -> M(ox) variants (one per methionine).
-        - ptm_max=1: at most one PTM per peptide (no combinations).
+        Parses existing modification tokens first so already-modified residues
+        (e.g. ``M(ox)`` or ``(acetyl)...``) are never double-modified.
         """
+        tokens = self._split_display_tokens(peptide)
+        normalized_seq = "".join(tokens)
         if not self.ptm_enabled:
-            return [peptide]
+            return [normalized_seq]
 
         MAX_VARIANTS = 8
-        variants = [peptide]
+        variants = [normalized_seq]
+        has_nterm = bool(tokens and tokens[0].startswith("("))
 
-        if self.ptm_acetyl:
+        if self.ptm_acetyl and not has_nterm:
             # Acetyl only on protein N-terminal peptides (not starting K/R after trypsin)
-            if peptide and peptide[0] not in ('K', 'R'):
-                variants.append(f"(acetyl){peptide}")
+            if tokens and tokens[0][0] not in ('K', 'R') and len(tokens) + 2 <= self.max_len:
+                variants.append("(acetyl)" + normalized_seq)
 
         if self.ptm_oxidation:
-            for i, aa in enumerate(peptide):
-                if aa == "M":
-                    ox = peptide[:i] + "M(ox)" + peptide[i + 1:]
-                    variants.append(ox)
+            for i, tok in enumerate(tokens):
+                # Only oxidize unmodified methionine tokens; skip existing M(ox)
+                if tok == "M":
+                    ox_tokens = tokens[:i] + ["M(ox)"] + tokens[i + 1:]
+                    variants.append("".join(ox_tokens))
 
         seen = set()
         unique = []
@@ -164,73 +201,112 @@ class PeptideDataset(BaseMassSpecDataset, IterableDataset):
     
     def _parse_peptide_tokens(self, peptide: str) -> List[str]:
         """
-        Parse a modified peptide sequence into amino acid and modification tokens.
-        Mirrors the regex splitting logic of BaseMassSpecDataset.
+        Parse a modified peptide sequence into model-canonical amino acid and modification tokens.
         """
-        import re
-        # Mirror BaseMassSpecDataset preprocessing
-        peptide = peptide.replace("I", "L")
-        tokens = re.split(r"(?<=.)(?=[A-Z])", peptide)
-        # Map unmodified C to C(carbamidomethyl)
-        tokens = ['C(carbamidomethyl)' if x == 'C' else x for x in tokens]
-        return tokens
+        tokens = self._split_display_tokens(peptide)
+        out: List[str] = []
+        for tok in tokens:
+            mapped = tok.replace("I", "L")
+            if mapped == "C":
+                mapped = "C(carbamidomethyl)"
+            out.append(mapped)
+        return out
     
     def _tokenize_peptide(self, peptide: str) -> Tuple[torch.Tensor, torch.Tensor]:
         """Tokenize a single peptide on demand using the base class method."""
         # Delegate to parent class _process_peptide
         return self._process_peptide(peptide)
 
+    def _compute_peptide_mass(self, variant: str) -> float:
+        """Compute neutral residue mass (excluding terminal H2O) across validated tokens."""
+        aa_tokens = self._parse_peptide_tokens(variant)
+        mass = 0.0
+        for tok in aa_tokens:
+            if tok not in self.modified_residue_masses:
+                raise ValueError(f"Unknown residue/modification mass for token '{tok}' in peptide: {variant}")
+            mass += float(self.modified_residue_masses[tok])
+        return mass
+
     def _load_peptides_strings_only(self) -> List[PeptideRecord]:
         """Load peptide strings without immediate tokenization to speed up initialization."""
-        # Step 1: read all target peptides from FASTA files
-        target_peptides: List[str] = []
+        raw_entries: List[Tuple[str, bool]] = []
         
         target_paths = self.target_data_paths
         if self.show_progress:
             target_paths = tqdm(target_paths, desc="Reading FASTA files", unit="file")
         
         for path in target_paths:
-            sequences = self._parse_fasta(path)
-            target_peptides.extend(sequences)
+            raw_entries.extend(self._parse_fasta(path))
         
-        if not target_peptides:
+        if not raw_entries:
             raise ValueError("No peptides found in FASTA files.")
-        
-        # Step 2: generate target modification variants, compute masses, and construct reversed decoys
+
+        has_explicit_decoys = any(is_decoy for _, is_decoy in raw_entries)
         all_records: List[PeptideRecord] = []
-        target_set_all = set()  # Set of all target and decoy variants for deduplication
-        
-        if self.show_progress:
-            print("Generating target and decoy modification variants and computing masses...")
-        
-        iterator = target_peptides
-        if self.show_progress:
-            iterator = tqdm(target_peptides, desc="Processing peptides", unit="peptide")
-        
-        for peptide in iterator:
-            # Generate target modification variants
-            variants = self._generate_modification_variants(peptide)
-            for variant in variants:
-                if variant not in target_set_all:  # Deduplicate
-                    target_set_all.add(variant)
-                    # Compute neutral residue mass (excluding terminal H2O) across modification-aware tokens
-                    aa_tokens = self._parse_peptide_tokens(variant)
-                    mass = sum(m for tok in aa_tokens if (m := self.modified_residue_masses.get(tok, 0.0)) > 0)
-                    all_records.append(PeptideRecord(peptide=variant, is_decoy=False, mass=mass))
-                    
-                    # Construct decoy by reversing the target variant (mass is invariant under reversal)
-                    reversed_variant = self._reverse_peptide(variant)
-                    if reversed_variant not in target_set_all:
-                        target_set_all.add(reversed_variant)  # Prevent duplicate decoys
-                        all_records.append(PeptideRecord(peptide=reversed_variant, is_decoy=True, mass=mass))
-        
+
+        if has_explicit_decoys:
+            if self.show_progress:
+                print(
+                    "Detected explicit DECOY headers in FASTA; preserving target/decoy labels "
+                    "without generating additional reversed decoys."
+                )
+            seen_targets: set[str] = set()
+            seen_decoys: set[str] = set()
+            # Pass 1: collect all explicit targets first (order-independent)
+            for peptide, is_decoy in raw_entries:
+                if is_decoy:
+                    continue
+                for variant in self._generate_modification_variants(peptide):
+                    ckey = self._canonical_key(variant)
+                    if ckey not in seen_targets:
+                        seen_targets.add(ckey)
+                        mass = self._compute_peptide_mass(variant)
+                        all_records.append(PeptideRecord(peptide=variant, is_decoy=False, mass=mass))
+            # Pass 2: collect explicit decoys that do not collide with any target (I/L-equivalent)
+            for peptide, is_decoy in raw_entries:
+                if not is_decoy:
+                    continue
+                for variant in self._generate_modification_variants(peptide):
+                    ckey = self._canonical_key(variant)
+                    if ckey not in seen_targets and ckey not in seen_decoys:
+                        seen_decoys.add(ckey)
+                        mass = self._compute_peptide_mass(variant)
+                        all_records.append(PeptideRecord(peptide=variant, is_decoy=True, mass=mass))
+        else:
+            if self.show_progress:
+                print("Generating target and decoy modification variants and computing masses...")
+            iterator = raw_entries
+            if self.show_progress:
+                iterator = tqdm(raw_entries, desc="Processing peptides", unit="peptide")
+
+            # Pass 1: collect ALL target variants first so target/decoy labels never depend on FASTA line order
+            target_variants: List[Tuple[str, float]] = []
+            target_canonical_keys: set[str] = set()
+            for peptide, _ in iterator:
+                for variant in self._generate_modification_variants(peptide):
+                    ckey = self._canonical_key(variant)
+                    if ckey not in target_canonical_keys:
+                        target_canonical_keys.add(ckey)
+                        mass = self._compute_peptide_mass(variant)
+                        target_variants.append((variant, mass))
+                        all_records.append(PeptideRecord(peptide=variant, is_decoy=False, mass=mass))
+
+            # Pass 2: generate reversed decoys skipping any I/L-equivalent collision with any target
+            decoy_canonical_keys: set[str] = set()
+            for variant, mass in target_variants:
+                reversed_variant = self._reverse_peptide(variant)
+                rev_key = self._canonical_key(reversed_variant)
+                if rev_key not in target_canonical_keys and rev_key not in decoy_canonical_keys:
+                    decoy_canonical_keys.add(rev_key)
+                    all_records.append(PeptideRecord(peptide=reversed_variant, is_decoy=True, mass=mass))
+
         if not all_records:
             raise ValueError("PeptideDataset was initialized with zero valid peptides.")
         
-        # Step 3: sort all records by mass
+        # Step 3: deterministic global sort by mass (tie-broken by peptide, decoy flag)
         if self.show_progress:
             print("Sorting peptides by mass...")
-        all_records.sort(key=lambda r: r.mass)
+        all_records.sort(key=lambda r: (r.mass, r.peptide, r.is_decoy))
         
         if self.show_progress:
             target_count = sum(1 for r in all_records if not r.is_decoy)

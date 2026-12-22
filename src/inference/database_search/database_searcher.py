@@ -76,41 +76,39 @@ class DatabaseSearcher:
             self.metadata = pickle.load(f)
             num_samples = len(self.metadata['peptides'])
         
-        # Read the NumPy header to determine dtype and shape; fall back to file-size inference on failure
-        file_size = embeddings_file.stat().st_size
-        dtype = None
-        shape = None
-        
-        try:
-            with open(embeddings_file, 'rb') as f:
-                version = np.lib.format.read_magic(f)
-                shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(f)
-                print(f"Embeddings shape: {shape}, dtype: {dtype}")
-        except Exception as e:
-            # Header read failed; infer shape and dtype from file size
-            print(f"Warning: Failed to read file header ({e}), inferring from file size")
-            # Try FP16 (2 bytes/element) and FP32 (4 bytes/element)
-            elements_fp16 = file_size // 2
-            elements_fp32 = file_size // 4
-
-            # Check which element width divides evenly by the number of samples
-            if elements_fp16 % num_samples == 0:
-                embedding_dim = elements_fp16 // num_samples
-                dtype = np.float16
-                shape = (num_samples, embedding_dim)
-                print(f"Inferred shape: {shape}, dtype: float16")
-            elif elements_fp32 % num_samples == 0:
-                embedding_dim = elements_fp32 // num_samples
-                dtype = np.float32
-                shape = (num_samples, embedding_dim)
-                print(f"Inferred shape: {shape}, dtype: float32")
+        # Load embeddings: use mmap-backed np.load for standard .npy files, with fallback for legacy raw memmaps
+        with open(embeddings_file, 'rb') as f:
+            magic = f.read(6)
+        if magic == b'\x93NUMPY':
+            self.embeddings = np.load(embeddings_file, mmap_mode='r')
+            print(f"Loaded embeddings (.npy mmap): shape={self.embeddings.shape}, dtype={self.embeddings.dtype}")
+        else:
+            file_size = embeddings_file.stat().st_size
+            meta_dim = self.metadata.get('embedding_dim')
+            meta_dtype = self.metadata.get('embedding_dtype')
+            if meta_dim and meta_dtype:
+                dtype = np.dtype(meta_dtype)
+                shape = (num_samples, int(meta_dim))
             else:
-                raise ValueError(f"Cannot infer embeddings format. "
-                               f"File size: {file_size}, samples: {num_samples}")
-        
-        # Memory-map directly while preserving original dtype (FP16 or FP32)
-        self.embeddings = np.memmap(embeddings_file, dtype=dtype, mode='r', shape=shape)
-        print(f"Loaded embeddings: shape={self.embeddings.shape}, dtype={self.embeddings.dtype}")
+                elements_fp32 = file_size // 4
+                elements_fp16 = file_size // 2
+                if num_samples > 0 and elements_fp32 % num_samples == 0 and (elements_fp32 // num_samples) == 512:
+                    dtype = np.float32
+                    shape = (num_samples, 512)
+                elif num_samples > 0 and elements_fp16 % num_samples == 0:
+                    dtype = np.float16
+                    shape = (num_samples, elements_fp16 // num_samples)
+                elif num_samples > 0 and elements_fp32 % num_samples == 0:
+                    dtype = np.float32
+                    shape = (num_samples, elements_fp32 // num_samples)
+                else:
+                    raise ValueError(
+                        f"Cannot infer legacy raw embeddings format. "
+                        f"File size: {file_size}, samples: {num_samples}"
+                    )
+                print(f"Warning: Legacy headerless embeddings file; inferred shape={shape}, dtype={dtype}")
+            self.embeddings = np.memmap(embeddings_file, dtype=dtype, mode='r', shape=shape)
+            print(f"Loaded embeddings (raw memmap): shape={self.embeddings.shape}, dtype={self.embeddings.dtype}")
         
         # Load peptide mass array
         masses_file = self.database_dir / 'masses.npy'
@@ -118,6 +116,12 @@ class DatabaseSearcher:
             raise FileNotFoundError(f"Masses file not found: {masses_file}")
         
         self.masses = np.load(masses_file).astype(np.float32)
+        self._masses_sorted = bool(len(self.masses) <= 1 or np.all(self.masses[:-1] <= self.masses[1:]))
+        if not self._masses_sorted:
+            print(
+                "Warning: masses.npy is not globally sorted; mass-filtered search will use "
+                "exact linear window masking instead of binary search."
+            )
         
         # Extract metadata arrays for fast indexing
         self.peptides = self.metadata['peptides']
@@ -143,7 +147,7 @@ class DatabaseSearcher:
                 print(f"FAISS index loaded: {type(self.index).__name__}")
         else:
             self.index = None
-            print("Warning: FAISS index not found. Only mass-filtered search will be available.")
+            print("Info: FAISS index not found; using direct NumPy/PyTorch scoring on embeddings.npy.")
     
     def search(
         self,
@@ -192,9 +196,9 @@ class DatabaseSearcher:
             ch = float(meta.get("charge", 1))
             neutral_masses[i] = ch * pmz - PROTON * ch - H2O
 
-        # Try GPU path
+        # Try GPU path (only when masses are sorted or mass filtering is off)
         import torch
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and (not use_mass_filter or getattr(self, "_masses_sorted", True)):
             try:
                 return self._search_gpu_full(
                     spectrum_embeddings, neutral_masses, spectrum_metadata,
@@ -232,11 +236,12 @@ class DatabaseSearcher:
         masses_gpu = torch.from_numpy(self.masses.copy()).cuda()
 
         hits = []
+        b_start = 0
 
-        for b_start in range(0, n_spec, search_batch):
-            # Adaptive batch size based on free VRAM
+        while b_start < n_spec:
+            # Adaptive batch size based on free VRAM (advance cursor by actual b_end so no spectra are skipped)
             free_gb = torch.cuda.mem_get_info()[0] / 1024**3
-            eff_batch = min(search_batch, max(256, int(free_gb * 200)))
+            eff_batch = min(search_batch, max(1, int(free_gb * 200)))
             b_end = min(b_start + eff_batch, n_spec)
             b_size = b_end - b_start
 
@@ -245,54 +250,63 @@ class DatabaseSearcher:
 
             if use_mass_filter and ppm_tolerance > 0:
                 delta = mass_batch * (ppm_tolerance / 1e6)
-                lo = torch.searchsorted(masses_gpu, mass_batch - delta)
-                hi = torch.searchsorted(masses_gpu, mass_batch + delta)
+                lo = torch.searchsorted(masses_gpu, mass_batch - delta, right=False)
+                hi = torch.searchsorted(masses_gpu, mass_batch + delta, right=True)
                 widths = hi - lo
                 b_max = int(widths.max().item())
                 if b_max <= 0:
+                    del spec_batch, mass_batch
+                    b_start = b_end
                     continue
 
-                # Cap intermediate tensor: [b_size, max_cand, 512] * 2 bytes < 8 GB
+                # Chunk along candidate width instead of truncating tail candidates
                 max_bytes = 6 * 1024**3  # 6 GB limit
-                max_allowed = int(max_bytes / (b_size * 512 * 2))
-                if b_max > max_allowed:
-                    b_max = max_allowed
-                    widths = torch.clamp(widths, max=b_max)
-                    hi = lo + widths
+                max_chunk = max(top_k, int(max_bytes / max(1, b_size * 512 * 2)))
+                running_scores = torch.full((b_size, top_k), float("-inf"), dtype=torch.float32, device="cuda")
+                running_idx = torch.full((b_size, top_k), -1, dtype=torch.int64, device="cuda")
 
-                idx_gpu = torch.full((b_size, b_max), -1, dtype=torch.int64, device="cuda")
-                for j in range(b_size):
-                    nc = widths[j].item()
-                    if nc > 0:
-                        idx_gpu[j, :nc] = torch.arange(lo[j], hi[j], device="cuda")
+                for c_offset in range(0, b_max, max_chunk):
+                    c_len = min(max_chunk, b_max - c_offset)
+                    offsets = torch.arange(c_offset, c_offset + c_len, device="cuda", dtype=torch.int64).unsqueeze(0)
+                    valid = offsets < widths.unsqueeze(1)
+                    cand_idx = (lo.unsqueeze(1) + offsets).clamp(min=0, max=len(self.peptides) - 1)
+                    cand_gpu = db_gpu[cand_idx]
+                    chunk_scores = (spec_batch.unsqueeze(1) * cand_gpu).sum(dim=-1).float()
+                    chunk_scores[~valid] = float("-inf")
+                    cand_idx = torch.where(valid, cand_idx, torch.full_like(cand_idx, -1))
+
+                    merged_scores = torch.cat([running_scores, chunk_scores], dim=1)
+                    merged_idx = torch.cat([running_idx, cand_idx], dim=1)
+                    k_keep = min(top_k, merged_scores.shape[1])
+                    top_s, top_pos = torch.topk(merged_scores, k_keep, dim=1)
+                    running_scores[:, :k_keep] = top_s
+                    running_idx[:, :k_keep] = torch.gather(merged_idx, 1, top_pos)
+                    del cand_gpu, chunk_scores, merged_scores, merged_idx
             else:
-                del db_gpu, masses_gpu
+                del db_gpu, masses_gpu, spec_batch, mass_batch
                 torch.cuda.empty_cache()
                 return self._search_cpu_full(
                     spec_emb, neutral_masses, metadata,
                     top_k, use_mass_filter, ppm_tolerance,
                 )
 
-            valid = idx_gpu >= 0
-            cand_gpu = db_gpu[idx_gpu.clamp(min=0)]
-            scores = (spec_batch.unsqueeze(1) * cand_gpu).sum(dim=-1).float()
-            scores[~valid] = float("-inf")
-
-            k = min(top_k, b_max)
-            topk_scores, topk_local = torch.topk(scores, k, dim=1)
-
-            idx_cpu = idx_gpu.cpu().numpy()
+            topk_scores_cpu = running_scores.cpu().numpy()
+            idx_cpu = running_idx.cpu().numpy()
             for j in range(b_size):
                 gi = b_start + j
                 meta = metadata[gi]
-                nc = int(widths[j].item()) if (use_mass_filter and ppm_tolerance > 0) else b_max
+                nc = int(widths[j].item())
                 k_eff = min(top_k, nc)
-                for rank in range(k_eff):
-                    score = topk_scores[j, rank].item()
-                    local = topk_local[j, rank].item()
-                    pep_idx = int(idx_cpu[j, local])
-                    if pep_idx < 0 or pep_idx >= len(self.peptides):
+                # Deterministic tie-breaking: descending score, decoy-first on exact tie, then peptide
+                cand_rows = []
+                for pos in range(k_eff):
+                    pep_idx = int(idx_cpu[j, pos])
+                    score = float(topk_scores_cpu[j, pos])
+                    if pep_idx < 0 or pep_idx >= len(self.peptides) or not np.isfinite(score):
                         continue
+                    cand_rows.append((pep_idx, score))
+                cand_rows.sort(key=lambda item: (-item[1], -int(self.decoys[item[0]]), self.peptides[item[0]]))
+                for rank, (pep_idx, score) in enumerate(cand_rows):
                     hits.append({
                         "rank": rank,
                         "score": score,
@@ -303,7 +317,8 @@ class DatabaseSearcher:
                         "spectrum_file_index": meta.get("spectrum_file_index", gi),
                     })
 
-            del spec_batch, cand_gpu, scores, idx_gpu
+            del spec_batch, mass_batch, running_scores, running_idx
+            b_start = b_end
 
         del db_gpu, masses_gpu
         torch.cuda.empty_cache()
@@ -329,26 +344,29 @@ class DatabaseSearcher:
             mass = neutral_masses[i]
             if use_mass_filter and ppm_delta:
                 d = mass * ppm_delta
-                lo = int(np.searchsorted(self.masses, mass - d, side="left"))
-                hi = int(np.searchsorted(self.masses, mass + d, side="right"))
+                if getattr(self, "_masses_sorted", True):
+                    lo = int(np.searchsorted(self.masses, mass - d, side="left"))
+                    hi = int(np.searchsorted(self.masses, mass + d, side="right"))
+                    cand = np.arange(lo, hi, dtype=np.int64)
+                else:
+                    cand = np.flatnonzero(np.abs(self.masses - mass) <= d).astype(np.int64)
             else:
-                lo, hi = 0, len(self.masses)
+                cand = np.arange(0, len(self.masses), dtype=np.int64)
 
-            if hi <= lo:
+            if len(cand) == 0:
                 continue
-            cand = np.arange(lo, hi, dtype=np.int64)
             scores = np.dot(db[cand], spec_emb[i:i + 1].T).squeeze(1)
             k = min(top_k, len(scores))
             if k <= 0:
                 continue
-            if k < len(scores):
-                tk = np.argpartition(-scores, k - 1)[:k]
-                tk = tk[np.argsort(-scores[tk])]
-            else:
-                tk = np.argsort(scores)[::-1]
+            # Deterministic ordering: descending score, decoy-first on exact ties, then peptide
+            order = sorted(
+                range(len(scores)),
+                key=lambda cl: (-float(scores[cl]), -int(self.decoys[int(cand[cl])]), self.peptides[int(cand[cl])]),
+            )[:k]
 
             meta = metadata[i]
-            for rank, cl in enumerate(tk):
+            for rank, cl in enumerate(order):
                 pep_idx = int(cand[cl])
                 hits.append({
                     "rank": rank,
@@ -361,41 +379,57 @@ class DatabaseSearcher:
                 })
         return hits
 
-    def apply_fdr(self, hits: List[Dict], fdr_threshold: float) -> List[Dict]:
+    def compute_tdc_table(self, hits: List[Dict]) -> List[Dict]:
+        """Compute equal-score-block TDC q-values (min(1, (D+1)/T)) on top-1 PSMs per spectrum."""
+        if not hits:
+            return []
+        from src.inference.ultraprot_plus.rescoring import compute_tdc_qvalues, select_top_psm_per_spectrum
+
+        df = pd.DataFrame(hits)
+        if {"file", "spectrum_file_index"}.issubset(df.columns):
+            df = df.copy()
+            df["_spectrum_key"] = df["file"].astype(str) + "::" + df["spectrum_file_index"].astype(str)
+            spec_col = "_spectrum_key"
+        elif "spectrum_file_index" in df.columns:
+            spec_col = "spectrum_file_index"
+        else:
+            df = df.copy()
+            df["_spectrum_key"] = np.arange(len(df))
+            spec_col = "_spectrum_key"
+
+        winners = select_top_psm_per_spectrum(df, score_col="score", spectrum_col=spec_col, decoy_col="decoy")
+        if "_spectrum_key" in winners.columns:
+            winners = winners.drop(columns=["_spectrum_key"])
+        if winners.empty:
+            return []
+
+        winners["q_value"] = compute_tdc_qvalues(
+            winners["score"].to_numpy(dtype=np.float64),
+            winners["decoy"].astype(bool).to_numpy(),
+        )
+        winners = winners.sort_values(
+            by=["score", "decoy", "predicted_peptide"],
+            ascending=[False, False, True],
+            kind="mergesort",
+        ).reset_index(drop=True)
+        return winners.to_dict(orient="records")
+
+    def apply_fdr(self, hits: List[Dict], fdr_threshold: float, *, include_decoys: bool = False) -> List[Dict]:
         """
-        Apply Target-Decoy Approach (TDA) FDR control.
+        Apply Target-Decoy Competition (TDC) FDR control using ``min(1, (D + 1) / T)``
+        over complete equal-score blocks (Methods / Supplementary Note 3).
 
-        Args:
-            hits: List of search result dictionaries.
-            fdr_threshold: FDR threshold (e.g., 0.01 for 1% FDR).
-
-        Returns:
-            Filtered rank-1 hits sorted by descending score with ``q_value <= fdr_threshold``.
+        Returns target-only rank-1 hits with ``q_value <= fdr_threshold`` unless
+        ``include_decoys=True``.
         """
         if not hits or fdr_threshold <= 0:
             return hits
-        import pandas as pd
-        df = pd.DataFrame(hits)
-        if "rank" in df.columns and "spectrum_file_index" in df.columns:
-            df_rank1 = df[df["rank"] == 0].copy()
-            if len(df_rank1) == 0:
-                df_rank1 = df.copy()
-        else:
-            df_rank1 = df.copy()
-        df_rank1 = df_rank1.sort_values("score", ascending=False).reset_index(drop=True)
-        is_decoy = df_rank1["decoy"].astype(bool).values
-        n = len(df_rank1)
-        q_values = np.zeros(n)
-        t, d = 0, 0
-        for i in range(n):
-            if is_decoy[i]: d += 1
-            else: t += 1
-            q_values[i] = d / max(t, 1)
-        for i in range(n - 2, -1, -1):
-            q_values[i] = min(q_values[i], q_values[i + 1])
-        df_rank1["q_value"] = q_values
-        filtered = df_rank1[df_rank1["q_value"] <= fdr_threshold].copy()
-        return filtered.to_dict(orient="records")
+        tdc_rows = self.compute_tdc_table(hits)
+        if not tdc_rows:
+            return []
+        if include_decoys:
+            return [r for r in tdc_rows if float(r["q_value"]) <= fdr_threshold]
+        return [r for r in tdc_rows if (not bool(r["decoy"])) and float(r["q_value"]) <= fdr_threshold]
 
     def save_results(
         self,
@@ -404,7 +438,7 @@ class DatabaseSearcher:
         apply_fdr_filter: bool = False,
         fdr_threshold: float = 0.01
     ) -> Path:
-        """Save search results, exporting unfiltered hits and optionally FDR-filtered hits."""
+        """Save unfiltered hits, full rank-1 TDC audit table (with decoys), and target-only FDR-filtered hits."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         
         original_hits = hits.copy() if hits else []
@@ -423,23 +457,32 @@ class DatabaseSearcher:
                 writer.writerows(original_hits)
             print(f"Saved unfiltered results: {unfiltered_path} ({original_hits_count} hits)")
         
-        # Apply FDR filtering and save filtered results if enabled
+        # Apply TDC FDR filtering and save both full rank-1 audit table (targets + decoys) and target-only table
         if apply_fdr_filter and fdr_threshold > 0:
-            filtered_hits = self.apply_fdr(original_hits, fdr_threshold)
+            tdc_all = self.compute_tdc_table(original_hits)
+            tdc_audit_path = output_path.parent / f"{output_path.stem}_tdc_all{output_path.suffix}"
+            if tdc_all:
+                with open(tdc_audit_path, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.DictWriter(f, fieldnames=tdc_all[0].keys())
+                    writer.writeheader()
+                    writer.writerows(tdc_all)
+                print(f"Saved rank-1 TDC audit table (targets + decoys): {tdc_audit_path} ({len(tdc_all)} PSMs)")
+
+            filtered_hits = [r for r in tdc_all if (not bool(r["decoy"])) and float(r["q_value"]) <= fdr_threshold]
             filtered_path = output_path.parent / f"{output_path.stem}_fdr_{fdr_threshold}{output_path.suffix}"
             
             if not filtered_hits:
-                print(f"Warning: No search results remained after FDR filtering; writing empty file: {filtered_path}")
+                print(f"Warning: No target hits passed TDC q <= {fdr_threshold}; writing empty file: {filtered_path}")
                 with open(filtered_path, 'w', newline='', encoding='utf-8') as f:
-                    f.write("# No search results found after FDR filtering\n")
+                    f.write(f"# No target hits passed TDC q <= {fdr_threshold}\n")
             else:
                 with open(filtered_path, 'w', newline='', encoding='utf-8') as f:
                     writer = csv.DictWriter(f, fieldnames=filtered_hits[0].keys())
                     writer.writeheader()
                     writer.writerows(filtered_hits)
-                print(f"Saved FDR-filtered results: {filtered_path} ({len(filtered_hits)} hits)")
+                print(f"Saved target-only FDR-filtered results: {filtered_path} ({len(filtered_hits)} target hits)")
             
-            print(f"FDR filtering summary: {original_hits_count} raw hits -> {len(filtered_hits) if filtered_hits else 0} filtered hits (FDR threshold={fdr_threshold})")
+            print(f"TDC FDR summary: {original_hits_count} raw hits -> {len(tdc_all)} rank-1 PSMs -> {len(filtered_hits)} target hits (q <= {fdr_threshold})")
             return filtered_path
         else:
             # Return unfiltered file path when FDR filtering is disabled

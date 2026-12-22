@@ -27,6 +27,7 @@ class SpectrumDataset(BaseMassSpecDataset, IterableDataset):
         self.world_size = world_size
         self.shuffle = shuffle
         self.mode = mode
+        self.base_seed = int(kwargs.get("seed", 42))
         self.iteration_count = 0
         self.file_metadata = {}  # Per-file row group metadata
         self.all_row_groups = []  # All row groups as (path, rg_idx, size)
@@ -100,8 +101,8 @@ class SpectrumDataset(BaseMassSpecDataset, IterableDataset):
         total_workers = self.world_size * num_workers
         global_worker_id = self.rank * num_workers + worker_id
         
-        # Generate random seed
-        seed = int(time.time()) + self.iteration_count if self.shuffle else 0
+        # Deterministic epoch seed shared across all workers (avoids time.time() drift across forked workers)
+        seed = self.base_seed + self.iteration_count if self.shuffle else 0
 
         # Process canonical row groups via row-group-level sharding
         canonical_rgs = self.canonical_rgs.copy()

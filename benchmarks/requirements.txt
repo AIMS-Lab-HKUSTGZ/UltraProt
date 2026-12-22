@@ -1,0 +1,5 @@
+# Isolated PyMOL / archival benchmark runtime dependencies (Python 3.11+)
+# Used automatically by benchmarks/scripts/reproduce.py inside outputs/benchmarks/.runtime-3.11
+# without modifying the main UltraProt environment (which pins numpy<2.0).
+numpy==2.4.6
+pymol-open-source==3.2.0a0.post5918

@@ -4,7 +4,7 @@ database_dir: '${oc.env:PROJECT_ROOT,.}/outputs/database'
 batch_size: 2048
 n_workers: 4
 max_len: 50
-use_faiss: True
+use_faiss: False  # Optional; set True if faiss-cpu is installed
 use_fp16: False
 
 ptm:

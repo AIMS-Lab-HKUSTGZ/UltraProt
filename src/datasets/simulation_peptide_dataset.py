@@ -122,9 +122,12 @@ class SimulationPeptideDataset(BaseMassSpecDataset, IterableDataset):
         nce = row.get("nce", self.default_nce)
         
         # Tokenize peptide sequence with modification handling
-        peptide_tokens, peptide_mask = process_peptide_with_modifications(
+        processed = process_peptide_with_modifications(
             peptide, max_len=self.max_len, skip_unsupported=True
         )
+        if processed is None:
+            raise ValueError(f"Unsupported peptide sequence or modification for simulation: '{peptide}'")
+        peptide_tokens, peptide_mask = processed
         
         return {
             "scan_id": scan_id,

@@ -34,8 +34,10 @@ class PeptideMetricsCalculator:
             # Stop immediately upon encountering EOS or PAD
             if token_int == self.eos_idx or token_int == self.pad_idx:
                 break
-            # Map unknown token indices to empty string
-            aa_list.append(self.idx2aa.get(token_int, ""))
+            # Model control tokens are not residues in the reported peptide.
+            residue = self.idx2aa.get(token_int, "")
+            if residue and residue not in {"[CLS]", "[DEC]", "[ENC]", "[MASK]"}:
+                aa_list.append(residue)
         return aa_list
 
     @staticmethod

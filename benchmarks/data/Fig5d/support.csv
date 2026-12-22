@@ -1,0 +1,16 @@
+method,evidence,supported,denominator
+UltraProt+,search,71476,109823
+UltraProt+,specific,101122,109823
+UltraProt+,context,91066,109823
+UltraProt+,spectra,80148,109823
+UltraProt+,patients,72377,109823
+UltraProt,search,65316,86860
+UltraProt,specific,79373,86860
+UltraProt,context,75670,86860
+UltraProt,spectra,65541,86860
+UltraProt,patients,59770,86860
+UltraProt de novo,search,58343,170654
+UltraProt de novo,specific,83476,170654
+UltraProt de novo,context,80764,170654
+UltraProt de novo,spectra,88492,170654
+UltraProt de novo,patients,74903,170654

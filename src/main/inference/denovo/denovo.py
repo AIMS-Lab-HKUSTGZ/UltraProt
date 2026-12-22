@@ -74,13 +74,28 @@ class DenovoInferenceModule(pl.LightningModule):
         )
         
         # Store predictions for the current process
-        self.predictions = []  
+        self.predictions = []
+        self._output_stem_override = None
         
         # Output directory shared across ranks (files are suffixed by rank)
         self.result_dir = cfg.general.get("result_dir", "prediction_results")
         os.makedirs(self.result_dir, exist_ok=True)
 
         self.save_hyperparameters()
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        # Default collation makes the Python neutral mass a float64 tensor.
+        # MPS cannot transfer doubles, even for metadata unused by the decoder.
+        mass = batch.get("neutral_mass")
+        if device.type == "mps" and torch.is_tensor(mass) and mass.dtype == torch.float64:
+            batch = {**batch, "neutral_mass": mass.float()}
+        return super().transfer_batch_to_device(batch, device, dataloader_idx)
+
+    def on_test_start(self):
+        # Use the same padded attention path as the demo on Apple GPUs.
+        # PyTorch 2.8 does not implement the nested-mask check on Metal.
+        if self.device.type == "mps":
+            self.model.spectrum_encoder.transformer_encoder.use_nested_tensor = False
 
     def on_test_epoch_start(self):
         """Reset accumulated predictions before each trainer.test run."""
@@ -160,10 +175,11 @@ class DenovoInferenceModule(pl.LightningModule):
             by_stem[key].append(pred)
 
         for stem, preds in by_stem.items():
-            if stem == "__single__":
+            effective_stem = self._output_stem_override if self._output_stem_override else stem
+            if effective_stem == "__single__":
                 fname = f"predictions_rank_{rank}.jsonl"
             else:
-                safe = _safe_result_basename(stem)
+                safe = _safe_result_basename(effective_stem)
                 fname = f"{safe}_predictions_rank_{rank}.jsonl"
             result_path = os.path.join(self.result_dir, fname)
             with open(result_path, "w", encoding="utf-8") as f:
@@ -186,15 +202,16 @@ def main(cfg: DictConfig):
             f"processing each file with an independent DataModule (load -> infer -> save)."
         )
 
+    use_mps = torch.backends.mps.is_available()
     dm_kwargs = dict(
         num_workers=cfg.general.get("num_workers", cfg.train.num_workers),
-        pin_memory=getattr(cfg.train, "pin_memory", True),
+        pin_memory=not use_mps and getattr(cfg.train, "pin_memory", True),
     )
 
     model = DenovoInferenceModule(cfg)
 
     trainer = Trainer(
-        precision="bf16-mixed",
+        precision="32-true" if use_mps else "bf16-mixed",
         accelerator="auto",
         devices=cfg.general.gpus if torch.cuda.is_available() else 1,
         strategy="ddp" if torch.cuda.device_count() > 1 else "auto",
@@ -207,17 +224,36 @@ def main(cfg: DictConfig):
     )
 
     if use_per_file:
+        # Disambiguate colliding filename stems across different input directories
+        stem_counts = defaultdict(int)
+        for p in spectrum_files:
+            stem_counts[os.path.splitext(os.path.basename(p))[0]] += 1
+        stem_seen = defaultdict(int)
+
         for i, one_path in enumerate(spectrum_files):
             print(f"[{i + 1}/{len(spectrum_files)}] {one_path}")
+            raw_stem = os.path.splitext(os.path.basename(one_path))[0]
+            stem_seen[raw_stem] += 1
+            if stem_counts[raw_stem] > 1:
+                parent_tag = _safe_result_basename(os.path.basename(os.path.dirname(os.path.abspath(one_path))))
+                model._output_stem_override = f"{raw_stem}_{parent_tag}_{stem_seen[raw_stem]:03d}"
+            else:
+                model._output_stem_override = None
             dcfg = OmegaConf.merge(
                 cfg.datasets,
                 OmegaConf.create({"test_paths": [one_path]}),
             )
             data_module = PretrainDataModule(dcfg, **dm_kwargs)
             trainer.test(model, datamodule=data_module)
+            if not model.predictions:
+                raise ValueError(f"No valid spectra were loaded from input file: {one_path}")
+        model._output_stem_override = None
     else:
+        model._output_stem_override = None
         data_module = PretrainDataModule(cfg.datasets, **dm_kwargs)
         trainer.test(model, datamodule=data_module)
+        if not model.predictions:
+            raise ValueError(f"No valid spectra were loaded from input paths: {paths}")
 
 
 if __name__ == "__main__":

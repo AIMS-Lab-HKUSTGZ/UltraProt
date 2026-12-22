@@ -187,7 +187,19 @@ class FrozenEvidenceModels:
         from src.inference.spectrum_simulation.simulation import compute_backbone_by_coordinates
         if (output/"receipt.json").exists():
             receipt=json.loads((output/"receipt.json").read_text())
-            if receipt["input_manifest_sha256"]!=sha256(manifest):raise ValueError("Existing evidence input changed")
+            expected_context=sha256(context_path) if context_path is not None and context_path.exists() else None
+            expected_code={p.name:sha256(p) for p in Path(__file__).parent.glob("*.py") if not p.name.startswith(".")}
+            checks={
+                "input_manifest_sha256": sha256(manifest),
+                "source_map_sha256": sha256(source_map_path),
+                "context_sha256": expected_context,
+                "tf_receipt_sha256": sha256(tf_dir/"receipt.json"),
+                "model_hashes": self.hashes,
+                "code_sha256": expected_code,
+            }
+            for key, expected in checks.items():
+                if receipt.get(key) != expected:
+                    raise ValueError(f"Existing evidence cache mismatch for '{key}'; use a new output directory.")
             for name,h in receipt["outputs"].items():
                 if sha256(output/name)!=h:raise ValueError("Existing evidence hash changed")
             return receipt
@@ -268,8 +280,15 @@ class FrozenEvidenceModels:
             pl.Series("spectral_cosine",cosines,dtype=pl.Float64),pl.Series("rt_prediction",rt_pred,dtype=pl.Float64),
             pl.Series("observed_rt_seconds",[spec[r["spectrum_id"]].get("rt_seconds") for r in rows],dtype=pl.Float64))
         evidence=tf.hstack(extra)
+        source_lookup=dict(zip(sources["candidate_id"].to_list(),sources["source_run"].to_list()))
+        run_values=[source_lookup.get(cid) for cid in evidence["candidate_id"].to_list()]
+        if any(v is None or (isinstance(v,str) and not v.strip()) for v in run_values):
+            raise ValueError("Every candidate_id in candidate_evidence must have a non-null source_run in source_map_path.")
         residuals,calibration=rt_calibrate(evidence,sources)
-        evidence=evidence.with_columns(pl.Series("rt_error",residuals,dtype=pl.Float64))
+        evidence=evidence.with_columns(
+            pl.Series("source_run",run_values,dtype=pl.Utf8),
+            pl.Series("rt_error",residuals,dtype=pl.Float64),
+        )
         evidence.write_parquet(output/"candidate_evidence.parquet")
         features=evidence.select([pl.col(k).cast(pl.Float64) for k in COMMON_FEATURES])
         features.write_parquet(output/"features_only.parquet")

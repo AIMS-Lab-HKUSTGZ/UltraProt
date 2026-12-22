@@ -282,6 +282,12 @@ def fit_and_rescore_run(
         _assert_no_identity_columns(df.columns)
     if spectrum_col not in df.columns:
         raise KeyError(f"Missing spectrum column '{spectrum_col}'")
+    missing_features = [f for f in features if f not in df.columns]
+    if missing_features:
+        raise ValueError(
+            f"Missing required evidence feature columns: {missing_features}. "
+            "Complete all 9 evidence features (via FrozenEvidenceModels.complete / `complete-evidence`) before rescoring."
+        )
 
     X, _ = prepare_feature_matrix(df, features=features)
     labeled_idx, y, stats = build_consensus_pseudo_labels(
@@ -337,6 +343,7 @@ def rescore_runs(
     features: Sequence[str] = COMMON_FEATURES,
     catboost_params: Mapping[str, Any] | None = None,
     allow_identity_columns: bool = False,
+    allow_single_run_fallback: bool = False,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Run identity-blind UltraProt+ rescoring independently within each RAW file.
 
@@ -346,12 +353,23 @@ def rescore_runs(
     df = _to_pandas(evidence)
     if not allow_identity_columns:
         _assert_no_identity_columns(df.columns)
+    missing_features = [f for f in features if f not in df.columns]
+    if missing_features:
+        raise ValueError(
+            f"Missing required evidence feature columns: {missing_features}. "
+            "Complete all 9 evidence features before running rescore_runs()."
+        )
 
     margins = np.full(len(df), np.nan, dtype=np.float64)
     scores = np.full(len(df), np.nan, dtype=np.float64)
     summaries: list[dict[str, Any]] = []
 
     if run_col not in df.columns:
+        if not allow_single_run_fallback:
+            raise ValueError(
+                f"Missing run column '{run_col}'. Include '{run_col}' for per-RAW rescoring, "
+                "or pass allow_single_run_fallback=True (--allow-single-run) for an explicit single-run table."
+            )
         m, s, summary = fit_and_rescore_run(
             df,
             source_run="default_run",
@@ -364,7 +382,12 @@ def rescore_runs(
         scores[:] = s
         summaries.append(summary.to_dict())
     else:
-        for run_name in sorted(df[run_col].dropna().unique(), key=str):
+        if df[run_col].isna().any():
+            raise ValueError(
+                f"Found {int(df[run_col].isna().sum())} row(s) with missing '{run_col}'. "
+                "Every candidate must belong to an explicit source run."
+            )
+        for run_name in sorted(df[run_col].unique(), key=str):
             mask = (df[run_col] == run_name).to_numpy()
             pos = np.flatnonzero(mask)
             part = df.iloc[pos]
@@ -391,23 +414,43 @@ def select_top_psm_per_spectrum(
     score_col: str,
     *,
     spectrum_col: str = "spectrum_id",
-    decoy_col: str = "is_decoy",
+    decoy_col: str | None = "is_decoy",
+    run_col: str | None = "source_run",
 ) -> pd.DataFrame:
-    """Retain the highest-scoring candidate per spectrum; exact ties favor the decoy."""
+    """Retain the highest-scoring candidate per spectrum (scoped by ``run_col`` when present).
+
+    When ``decoy_col`` is provided, exact score ties favor the decoy (standard TDC rule).
+    Pass ``decoy_col=None`` for identity-blind top-1 selection directly on ``rescore`` outputs.
+    """
     df = _to_pandas(table)
     scores = pd.to_numeric(df[score_col], errors="coerce")
     df = df.loc[np.isfinite(scores)].copy()
     if df.empty:
         return df
 
+    group_cols = (
+        [run_col, spectrum_col]
+        if (run_col is not None and run_col in df.columns and run_col != spectrum_col)
+        else [spectrum_col]
+    )
+
     df["_score_sort"] = pd.to_numeric(df[score_col], errors="coerce").to_numpy(dtype=np.float64)
-    df["_decoy_sort"] = df[decoy_col].astype(bool).astype(np.int8)
+    if decoy_col is None:
+        df["_decoy_sort"] = np.int8(0)
+    else:
+        if decoy_col not in df.columns:
+            raise ValueError(
+                f"Column '{decoy_col}' not found in table (UltraProt+ rescore outputs are identity-blind). "
+                "Merge your target/decoy sidecar before TDC evaluation, or pass decoy_col=None for "
+                "identity-blind top-1 selection."
+            )
+        df["_decoy_sort"] = df[decoy_col].astype(bool).astype(np.int8)
     df = df.sort_values(
-        by=[spectrum_col, "_score_sort", "_decoy_sort"],
-        ascending=[True, False, False],
+        by=[*group_cols, "_score_sort", "_decoy_sort"],
+        ascending=[*([True] * len(group_cols)), False, False],
         kind="mergesort",
     )
-    winners = df.drop_duplicates(subset=[spectrum_col], keep="first").drop(
+    winners = df.drop_duplicates(subset=group_cols, keep="first").drop(
         columns=["_score_sort", "_decoy_sort"]
     )
     return winners.reset_index(drop=True)
@@ -468,6 +511,7 @@ def compute_peptide_qvalues(
         score_col=score_col,
         spectrum_col=peptide_col,
         decoy_col=decoy_col,
+        run_col=None,
     )
     if best_pep.empty:
         best_pep["peptide_q_value"] = np.empty(0, dtype=np.float64)

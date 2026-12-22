@@ -90,12 +90,12 @@ def build_database(
         batch_size = batch_embeddings.shape[0]
         batch_embeddings_fp32 = batch_embeddings.astype(np.float32)
         
-        # Initialize embedding dimension and memmap storage
+        # Initialize embedding dimension and .npy memmap storage (writes valid .npy header while streaming)
         if embedding_dim is None:
             embedding_dim = batch_embeddings.shape[1]
             dtype = np.float16 if use_fp16 else np.float32
-            embeddings_memmap = np.memmap(
-                embeddings_file, dtype=dtype, mode='w+', shape=(total_samples, embedding_dim)
+            embeddings_memmap = np.lib.format.open_memmap(
+                embeddings_file, mode='w+', dtype=dtype, shape=(total_samples, embedding_dim)
             )
             
             # Initialize FAISS index if enabled
@@ -124,7 +124,42 @@ def build_database(
     if embeddings_memmap is not None:
         embeddings_memmap.flush()
         del embeddings_memmap
-    
+
+    # Guarantee deterministic global mass ordering across embeddings, metadata, masses, and optional FAISS index
+    # (multi-worker IterableDataset DataLoaders interleave worker shards out of global order)
+    masses_arr = np.array(all_masses, dtype=np.float32)
+    peptides_arr = np.array(all_peptides, dtype=object)
+    decoys_arr = np.array(all_decoys, dtype=bool)
+    order = np.lexsort((decoys_arr.astype(np.int8), peptides_arr, masses_arr))
+    already_ordered = bool(len(order) <= 1 or np.array_equal(order, np.arange(len(order))))
+    if not already_ordered and embedding_dim is not None:
+        print("Reordering database entries by global mass order...")
+        src_mm = np.load(embeddings_file, mmap_mode='r')
+        tmp_emb = database_dir / 'embeddings.sorted.tmp.npy'
+        dst_mm = np.lib.format.open_memmap(
+            tmp_emb, mode='w+', dtype=src_mm.dtype, shape=(total_count, embedding_dim)
+        )
+        chunk = 65536
+        for start in range(0, total_count, chunk):
+            end = min(start + chunk, total_count)
+            dst_mm[start:end] = src_mm[order[start:end]]
+        dst_mm.flush()
+        del dst_mm, src_mm
+        tmp_emb.replace(embeddings_file)
+        masses_arr = masses_arr[order]
+        all_peptides = [all_peptides[int(i)] for i in order]
+        all_decoys = [bool(all_decoys[int(i)]) for i in order]
+        all_masses = [float(m) for m in masses_arr]
+        if use_faiss and index is not None:
+            # Rebuild FAISS index in exact sorted order so FAISS IDs stay aligned with metadata/masses
+            del index
+            index = _create_faiss_index(embedding_dim)
+            sorted_mm = np.load(embeddings_file, mmap_mode='r')
+            for start in range(0, total_count, chunk):
+                end = min(start + chunk, total_count)
+                index.add(np.asarray(sorted_mm[start:end], dtype=np.float32))
+            del sorted_mm
+
     # Save FAISS index if enabled
     if use_faiss and index is not None:
         print("Saving FAISS index...")
@@ -137,10 +172,16 @@ def build_database(
         print("Skipping FAISS index (use_faiss=False)")
     
     # Save metadata
-    metadata = {'peptides': all_peptides, 'decoys': all_decoys, 'masses': all_masses}
+    metadata = {
+        'peptides': all_peptides,
+        'decoys': all_decoys,
+        'masses': all_masses,
+        'embedding_dim': embedding_dim,
+        'embedding_dtype': str(np.dtype(dtype)) if embedding_dim is not None else None,
+    }
     with open(database_dir / 'metadata.pkl', 'wb') as f:
         pickle.dump(metadata, f)
-    np.save(database_dir / 'masses.npy', np.array(all_masses, dtype=np.float32))
+    np.save(database_dir / 'masses.npy', masses_arr)
     
     _cleanup_memory(device)
     

@@ -89,34 +89,66 @@ def calculate_mse_from_csv(csv_path: Path, task: str = None) -> dict:
 
     assert task in ["rt", "ccs"], f"task must be 'rt' or 'ccs', got '{task}'"
 
-    # Select evaluation columns
+    # Select evaluation columns using matched non-null pairs (never mix uncalibrated iRT with raw minutes)
+    eval_space = None
+    unit = None
+    pred_col = None
+    true_col = None
+
     if task == "rt":
-        # Prefer calibrated RT columns; fall back to normalized iRT space if uncalibrated
-        if "rt_pred" in df.columns and df["rt_pred"].notna().any():
+        if {"rt_pred", "rt_true"}.issubset(df.columns) and df[["rt_pred", "rt_true"]].dropna().shape[0] > 0:
             pred_col, true_col = "rt_pred", "rt_true"
-        elif {"rt_pred_normalized", "rt_true_normalized"}.issubset(df.columns):
+            eval_space, unit = "calibrated_rt", "min"
+        elif (
+            {"rt_pred_normalized", "rt_true_normalized"}.issubset(df.columns)
+            and df[["rt_pred_normalized", "rt_true_normalized"]].dropna().shape[0] > 0
+        ):
             pred_col, true_col = "rt_pred_normalized", "rt_true_normalized"
+            eval_space, unit = "normalized_irt", "normalized iRT"
         else:
-            raise ValueError("RT evaluation requires (rt_pred, rt_true) or (rt_pred_normalized, rt_true_normalized) columns.")
+            metrics = {
+                "MAE_RT": None,
+                "R²_RT": None,
+                "eval_space": "uncalibrated",
+                "unit": None,
+                "n_valid": 0,
+            }
+            if {"irt_pred", "rt_true"}.issubset(df.columns):
+                paired = df[["irt_pred", "rt_true"]].dropna()
+                if len(paired) >= 2 and paired["irt_pred"].std(ddof=0) > 0 and paired["rt_true"].std(ddof=0) > 0:
+                    metrics["pearson_r_irt_vs_rt"] = float(np.corrcoef(paired["irt_pred"], paired["rt_true"])[0, 1])
+                    metrics["n_paired_irt_rt"] = int(len(paired))
+            return metrics
     else:
-        pred_col, true_col = "ccs_pred", "ccs_true"
+        if {"ccs_pred", "ccs_true"}.issubset(df.columns) and df[["ccs_pred", "ccs_true"]].dropna().shape[0] > 0:
+            pred_col, true_col = "ccs_pred", "ccs_true"
+            eval_space, unit = "ccs", "Å²"
+        else:
+            return {
+                "MAE_CCS": None,
+                "R²_CCS": None,
+                "eval_space": "unlabeled",
+                "unit": None,
+                "n_valid": 0,
+            }
 
-    pred = df[pred_col].dropna()
-    true = df[true_col].dropna()
-
-    if len(pred) == 0 or len(true) == 0:
-        raise ValueError(f"{task.upper()} data is empty; cannot compute metrics.")
+    valid = df[[pred_col, true_col]].dropna()
+    pred = valid[pred_col].to_numpy(dtype=float)
+    true = valid[true_col].to_numpy(dtype=float)
 
     # Compute metrics
     errors = pred - true
-    mae = np.abs(errors).mean()
-    ss_res = ((true - pred) ** 2).sum()
-    ss_tot = ((true - true.mean()) ** 2).sum()
-    r2 = 1 - (ss_res / (ss_tot + 1e-8))
+    mae = float(np.abs(errors).mean())
+    ss_res = float(((true - pred) ** 2).sum())
+    ss_tot = float(((true - true.mean()) ** 2).sum())
+    r2 = float(1.0 - (ss_res / (ss_tot + 1e-8)))
 
     metrics = {
         f"MAE_{task.upper()}": mae,
         f"R²_{task.upper()}": r2,
+        "eval_space": eval_space,
+        "unit": unit,
+        "n_valid": int(len(valid)),
     }
 
     return metrics

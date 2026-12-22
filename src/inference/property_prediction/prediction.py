@@ -72,16 +72,20 @@ def predict_properties(
                     result["charge"] = int(batch["charge"][i])
                 
                 if task == 'rt':
+                    true_norm = float(property_true_normalized[i])
+                    true_raw = float(property_true[i])
                     result["rt_pred_normalized"] = float(property_pred_normalized[i])
-                    result["rt_true_normalized"] = float(property_true_normalized[i])
+                    result["rt_true_normalized"] = None if np.isnan(true_norm) else true_norm
                     result["irt_pred"] = float(property_pred[i])
                     result["rt_pred"] = None
-                    result["rt_true"] = float(property_true[i])
+                    result["rt_true"] = None if np.isnan(true_raw) else true_raw
                 else:
+                    true_norm = float(property_true_normalized[i])
+                    true_raw = float(property_true[i])
                     result["ccs_pred_normalized"] = float(property_pred_normalized[i])
-                    result["ccs_true_normalized"] = float(property_true_normalized[i])
+                    result["ccs_true_normalized"] = None if np.isnan(true_norm) else true_norm
                     result["ccs_pred"] = float(property_pred[i])
-                    result["ccs_true"] = float(property_true[i])
+                    result["ccs_true"] = None if np.isnan(true_raw) else true_raw
                 
                 results.append(result)
 
